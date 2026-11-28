@@ -308,6 +308,7 @@
         <input class="field" type="number" id="fQty" placeholder="Количество, шт." value="10" />
         <select class="field" id="fCat">
           <option value="Жидкости">Жидкости</option>
+          <option value="Снюс">Снюс</option>
           <option value="Картриджи и Испарители">Картриджи и Испарители</option>
           <option value="Устройства">Устройства</option>
           <option value="Одноразки">Одноразки</option>
@@ -322,10 +323,10 @@
       </div>
 
       <div class="box">
-        <div class="box-title">Загрузка PDF-накладной</div>
+        <div class="box-title">Импорт накладной (PDF)</div>
         <input class="field" type="file" id="fPdf" accept="application/pdf" />
-        <input class="field" type="number" id="fMarkup" placeholder="Наценка, руб." value="0" />
-        <button class="btn" onclick="uploadPdf()">Импортировать PDF</button>
+        <button class="btn" onclick="uploadPdf()">Разобрать PDF</button>
+        <div id="pdfPreview"></div>
       </div>
 
       <div class="box">
@@ -402,7 +403,7 @@
       return clean;
     }
 
-    const CATEGORIES = ['Все', 'Жидкости', 'Картриджи и Испарители', 'Устройства', 'Одноразки', 'Разное'];
+    const CATEGORIES = ['Все', 'Жидкости', 'Снюс', 'Картриджи и Испарители', 'Устройства', 'Одноразки', 'Разное'];
     let activeCat = 'Все';
     let catalog = [];
     let cart = [];
@@ -822,6 +823,8 @@
       `).join('');
     }
 
+    let pdfPreview = [];
+
     async function uploadPdf() {
       const file = document.getElementById('fPdf').files[0];
       if (!file) {
@@ -830,22 +833,71 @@
       }
       const fd = new FormData();
       fd.append('file', file);
-      fd.append('markup_rubles', document.getElementById('fMarkup').value || 0);
       fd.append('user_id', String(userId));
       if (initDataRaw) fd.append('initData', initDataRaw);
       try {
         const r = await fetch('/api/upload-pdf', { method: 'POST', headers: apiHeaders(), body: fd });
         const d = await r.json();
-        if (d.success) {
-          document.getElementById('fPdf').value = '';
-          await fetchCatalog();
-          renderAdminProds();
-          showToast(`Импортировано позиций: ${d.added}`);
-        } else {
-          showToast(d.error || 'Ошибка PDF');
+        if (!d.success) {
+          showToast(d.error || 'Не удалось разобрать PDF');
+          return;
         }
+        pdfPreview = d.items || [];
+        renderPdfPreview();
+        showToast('Найдено позиций: ' + pdfPreview.length + ' — проверьте и импортируйте');
       } catch (e) {
         showToast('Ошибка загрузки PDF');
+      }
+    }
+
+    function renderPdfPreview() {
+      const box = document.getElementById('pdfPreview');
+      if (!pdfPreview.length) { box.innerHTML = ''; return; }
+      box.innerHTML = pdfPreview.map(function (it, i) {
+        return '<div class="item-row"><div style="flex:1">' +
+          '<div style="font-size:13px;margin-bottom:6px;">' + escapeHtml(it.name) + '</div>' +
+          '<div style="display:flex;gap:6px;">' +
+            '<input class="field" style="margin:0;padding:8px" type="number" step="0.01" value="' + it.price + '" oninput="pdfPreview[' + i + '].price=Number(this.value)">' +
+            '<input class="field" style="margin:0;padding:8px" type="number" value="' + it.qty + '" oninput="pdfPreview[' + i + '].qty=Number(this.value)">' +
+          '</div>' +
+          '<div style="font-size:11px;color:var(--muted);margin-top:4px;">' + (it.price_rule ? 'цена по правилу' : (it.price_markup ? 'закупка + ' + it.price_markup + ' ₽' : 'закупка')) + ' • цена / кол-во • ' +
+            (it.exists ? 'уже в каталоге: ' + it.current_qty + ' шт' : 'новый товар') +
+            ' • ' + escapeHtml(it.category || '') + '</div>' +
+        '</div></div>';
+      }).join('') +
+      '<div style="display:flex;gap:8px;margin-top:10px;">' +
+        '<button class="btn" onclick="confirmPdfImport()">Импортировать ' + pdfPreview.length + ' поз.</button>' +
+        '<button class="btn secondary" onclick="cancelPdfPreview()">Отмена</button>' +
+      '</div>';
+    }
+
+    function cancelPdfPreview() {
+      pdfPreview = [];
+      renderPdfPreview();
+      document.getElementById('fPdf').value = '';
+    }
+
+    async function confirmPdfImport() {
+      if (!pdfPreview.length) return;
+      try {
+        const r = await fetch('/api/upload-pdf/confirm', {
+          method: 'POST',
+          headers: apiHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ items: pdfPreview, user_id: userId, initData: initDataRaw })
+        });
+        const d = await r.json();
+        if (!d.success) {
+          showToast(d.error || 'Ошибка импорта');
+          return;
+        }
+        showToast('Добавлено: ' + d.added + ', обновлено: ' + d.updated + (d.skipped ? ', пропущено: ' + d.skipped : ''));
+        pdfPreview = [];
+        renderPdfPreview();
+        document.getElementById('fPdf').value = '';
+        await fetchCatalog();
+        renderAdminProds();
+      } catch (e) {
+        showToast('Ошибка импорта');
       }
     }
 

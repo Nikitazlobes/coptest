@@ -15,6 +15,7 @@ from flask import Flask, request, jsonify, send_file
 from flask_cors import CORS
 from werkzeug.utils import secure_filename
 from orders_web import ADMIN_COOKIE, admin_cookie_is_valid, create_blueprint
+from invoice_parser import parse_invoice_text
 
 # --- НАСТРОЙКИ ---
 TOKEN = '8883222497:AAEBZoTJg6flq4CRV2-AakrY_4EJCYsGPKo'
@@ -84,16 +85,46 @@ def set_setting(cur, key, value):
     db_execute(cur, "INSERT INTO settings (key, value) VALUES (?, ?)", (key, str(value)))
 
 
+# Цены по категориям: закупочную цену для них не используем.
+PRICE_RULES = {
+    'Жидкости': float(os.environ.get('PRICE_LIQUIDS', 450)),
+    'Снюс': float(os.environ.get('PRICE_SNUS', 400)),
+    'Картриджи и Испарители': float(os.environ.get('PRICE_CARTRIDGES', 350)),
+}
+
+# Категории, где цена = закупка + фиксированная наценка.
+PRICE_MARKUP = {
+    'Одноразки': float(os.environ.get('MARKUP_DISPOSABLES', 350)),
+}
+
+
 def detect_category(product_name: str) -> str:
+    """Категория определяет и цену продажи, поэтому порядок проверок важен."""
     name = (product_name or "").lower()
-    if any(w in name for w in ['жидкость', 'жижа', 'жижка', 'liq', 'liquid', 'liquids', 'salt', 'солевая', 'щелочь', 'хард', 'hard']):
-        return 'Жидкости'
-    if any(w in name for w in ['картридж', 'катридж', 'испаритель', 'испар', 'coil', 'испарик', 'бак', 'карт', 'сетка', 'consumables']):
+
+    if any(w in name for w in ['снюс', 'snus', 'никопод', 'nicopod', 'pouch', 'паучи']):
+        return 'Снюс'
+
+    if any(w in name for w in ['картридж', 'катридж', 'cartridge', 'испаритель', 'испар',
+                               'coil', 'испарик', 'сетка', 'consumables']):
         return 'Картриджи и Испарители'
-    if any(w in name for w in ['pod', 'под', 'набор', 'kit', 'устройство', 'пасито', 'pasito', 'charon', 'чарон', 'xros', 'aegis', 'knight', 'hero']):
-        return 'Устройства'
-    if any(w in name for w in ['одноразка', 'одноразовая', 'puff', 'тяг', 'bar']):
+
+    if any(w in name for w in ['жидкость', 'жидкости', 'жижа', 'жижка', 'liq',
+                               'liquid', 'salt', 'солев', 'щелоч']):
+        return 'Жидкости'
+
+    # «… 80MG 30ml» — почти всегда жидкость, даже без слова «жидкость»
+    if ('mg' in name and ('ml' in name or 'мл' in name)) or 'мг/мл' in name:
+        return 'Жидкости'
+
+    # до «устройств»: «под» иначе поймает «подзарядку»
+    if any(w in name for w in ['однораз', 'puff', 'тяг', 'bar']):
         return 'Одноразки'
+
+    if any(w in name for w in ['pod', 'под-систем', 'набор', 'kit', 'устройств', 'pasito',
+                               'charon', 'xros', 'aegis', 'knight', 'hero']):
+        return 'Устройства'
+
     return 'Разное'
 
 
@@ -869,77 +900,104 @@ def upload_image():
 
 @flask_app.route('/api/upload-pdf', methods=['POST'])
 def api_upload_pdf():
+    """Разбор накладной: возвращает найденные позиции, в базу НЕ пишет."""
     try:
         if not is_admin_request(request.form.to_dict()):
             return jsonify({'error': 'Доступ запрещён'}), 403
 
-        if 'file' not in request.files:
-            return jsonify({'error': 'Файл не найден в запросе'}), 400
-
-        file = request.files['file']
-        if file.filename == '':
+        file = request.files.get('file')
+        if file is None or not file.filename:
             return jsonify({'error': 'Файл не выбран'}), 400
 
-        markup_rubles = int(float(request.form.get('markup_rubles', 0) or 0))
-        pdf_reader = PyPDF2.PdfReader(file)
-        full_text = ""
-        for page in pdf_reader.pages:
-            extracted = page.extract_text()
-            if extracted:
-                full_text += extracted + "\n"
+        try:
+            markup_rubles = float(str(request.form.get('markup_rubles', '0')).replace(',', '.') or 0)
+        except ValueError:
+            markup_rubles = 0.0
+
+        reader = PyPDF2.PdfReader(file)
+        full_text = "\n".join((page.extract_text() or "") for page in reader.pages)
+
+        items, stats = parse_invoice_text(full_text)
+        if not items:
+            return jsonify({
+                'success': False,
+                'error': 'Не удалось найти позиции. Если PDF — скан (картинка), текст из него не извлекается: нужен текстовый PDF или Excel.',
+                'stats': stats,
+            }), 422
 
         conn = get_db_connection()
         cur = conn.cursor()
-        added_count = 0
-
-        pattern = r'(\d+[\s\d]*[.,]\d{2})\s*(\d+)\s*шт\s*\d+[\s\d]*[.,]\d{2}\s*(\d+)?'
-        matches = list(re.finditer(pattern, full_text, re.IGNORECASE))
-
-        last_end = 0
-        for match in matches:
-            price_str = match.group(1).replace(' ', '').replace(',', '.')
-            qty_str = match.group(2)
-
-            try:
-                base_price = float(price_str)
-                if base_price < 10:
-                    continue
-
-                final_price = int(base_price + markup_rubles)
-                quantity = int(qty_str) if qty_str else 1
-
-                raw_name = full_text[last_end:match.start()].strip()
-                last_end = match.end()
-
-                clean_name = re.sub(r'^\d+[\.\)]?\s*', '', raw_name).strip()
-                clean_name = clean_name.replace('\n', ' ').replace('|', '').strip()
-
-                if any(w in clean_name.lower() for w in ["mg opt", "заказ №", "заказчик", "наименование", "итого"]):
-                    continue
-
-                if len(clean_name) > 2:
-                    category = detect_category(clean_name)
-
-                    db_execute(cur, "SELECT id, quantity FROM products WHERE name = ?", (clean_name,))
-                    existing = cur.fetchone()
-                    if existing:
-                        p_id = existing['id'] if isinstance(existing, dict) else existing[0]
-                        p_qty = existing['quantity'] if isinstance(existing, dict) else existing[1]
-                        new_qty = (p_qty or 0) + quantity
-                        db_execute(cur, "UPDATE products SET price = ?, quantity = ?, category = ? WHERE id = ?", (final_price, new_qty, category, p_id))
-                    else:
-                        db_execute(cur, "INSERT INTO products (name, price, quantity, category) VALUES (?, ?, ?, ?)", (clean_name, final_price, quantity, category))
-                    added_count += 1
-            except ValueError:
-                pass
-
-        conn.commit()
+        for item in items:
+            item['category'] = detect_category(item['name'])
+            rule_price = PRICE_RULES.get(item['category'])
+            markup = PRICE_MARKUP.get(item['category'], 0) + markup_rubles
+            if rule_price is not None:
+                item['price'] = round(rule_price, 2)
+                item['price_rule'] = True
+                item['price_markup'] = 0
+            else:
+                item['price'] = round(item['price'] + markup, 2)
+                item['price_rule'] = False
+                item['price_markup'] = round(markup, 2)
+            db_execute(cur, "SELECT quantity FROM products WHERE LOWER(name) = LOWER(?)", (item['name'],))
+            row = cur.fetchone()
+            if row is None:
+                item['exists'] = False
+                item['current_qty'] = 0
+            else:
+                item['exists'] = True
+                item['current_qty'] = row['quantity'] if isinstance(row, dict) else row[0]
         cur.close()
         conn.close()
 
-        return jsonify({'success': True, 'added': added_count})
+        return jsonify({'success': True, 'items': items, 'stats': stats})
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'error': f'Не удалось прочитать PDF: {e}'}), 500
+
+
+@flask_app.route('/api/upload-pdf/confirm', methods=['POST'])
+def api_upload_pdf_confirm():
+    """Импорт проверенных позиций в каталог."""
+    data = request.get_json(silent=True) or {}
+    if not is_admin_request(data):
+        return jsonify({'error': 'Доступ запрещён'}), 403
+
+    items = data.get('items') or []
+    if not isinstance(items, list) or not items:
+        return jsonify({'error': 'Нет позиций для импорта'}), 400
+
+    added = updated = skipped = 0
+    conn = get_db_connection()
+    cur = conn.cursor()
+    for item in items:
+        name = str(item.get('name') or '').strip()
+        try:
+            price = float(item.get('price') or 0)
+            qty = int(float(item.get('qty') or 0))
+        except (TypeError, ValueError):
+            skipped += 1
+            continue
+        if len(name) < 2 or qty <= 0 or price < 0:
+            skipped += 1
+            continue
+
+        category = item.get('category') or detect_category(name)
+        db_execute(cur, "SELECT id FROM products WHERE LOWER(name) = LOWER(?)", (name,))
+        row = cur.fetchone()
+        if row is None:
+            db_execute(cur, "INSERT INTO products (name, price, quantity, category) VALUES (?, ?, ?, ?)",
+                       (name, price, qty, category))
+            added += 1
+        else:
+            p_id = row['id'] if isinstance(row, dict) else row[0]
+            db_execute(cur, "UPDATE products SET price = ?, quantity = quantity + ?, category = ? WHERE id = ?",
+                       (price, qty, category, p_id))
+            updated += 1
+
+    conn.commit()
+    cur.close()
+    conn.close()
+    return jsonify({'success': True, 'added': added, 'updated': updated, 'skipped': skipped})
 
 
 @flask_app.route('/api/broadcast', methods=['POST'])
