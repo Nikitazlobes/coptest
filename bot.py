@@ -545,7 +545,7 @@ def get_user_orders():
                 'items_list': parsed_items,
                 'total': float(r_dict.get('total', 0)),
                 'status': r_dict.get('status', 'new'),
-                'created_at': str(r_dict.get('created_at', ''))
+                'created_at': str(r_dict.get('created_at') or r_dict.get('createdAt') or '')
             })
 
         cur.close()

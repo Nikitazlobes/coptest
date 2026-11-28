@@ -203,7 +203,7 @@ def create_blueprint(get_db_connection, db_execute, is_postgres: bool, *,
             "items": _val(row, "items") or "",
             "total": _val(row, "total") or 0,
             "status": _val(row, "status") or "new",
-            "created_at": str(_val(row, "created_at") or ""),
+            "created_at": str(_val(row, "created_at") or _val(row, "createdAt") or ""),
             "public_token": _val(row, "public_token") or "",
         }
 
